@@ -1,0 +1,27 @@
+﻿# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Model weights
+yolo26n.pt
+
+# Firebase private keys
+serviceAccountKey.json
+*firebase-adminsdk*.json
+
+# Editor files
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,113 @@
+
+@import "tailwindcss";
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: Inter, Arial, sans-serif;
+  background: #080d1b;
+  color: white;
+}
+
+.auth-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(circle at top right, #172554, #080d1b 60%);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 430px;
+  padding: 40px;
+  background: #111a2e;
+  border: 1px solid #263653;
+  border-radius: 20px;
+  box-shadow: 0 20px 60px #0008;
+}
+
+.auth-card h1 {
+  font-size: 30px;
+  color: #60a5fa;
+  margin-bottom: 8px;
+}
+
+.auth-card > p:first-of-type {
+  color: #94a3b8;
+  margin-bottom: 32px;
+}
+
+.auth-card h2 {
+  font-size: 24px;
+  margin-bottom: 24px;
+}
+
+.auth-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.auth-card input {
+  width: 100%;
+  padding: 14px;
+  background: #0b1222;
+  color: white;
+  border: 1px solid #334155;
+  border-radius: 9px;
+  outline: none;
+}
+
+.auth-card input:focus {
+  border-color: #60a5fa;
+}
+
+.auth-card button {
+  cursor: pointer;
+  border: none;
+  border-radius: 9px;
+  padding: 13px;
+  font-weight: 600;
+}
+
+.auth-card form button {
+  background: #2563eb;
+  color: white;
+}
+
+.google-button {
+  width: 100%;
+  background: white;
+  color: #172033;
+  margin-top: 16px;
+}
+
+.text-button {
+  background: transparent;
+  color: #60a5fa;
+  padding: 5px !important;
+}
+
+.auth-divider {
+  text-align: center;
+  color: #94a3b8;
+  margin-top: 20px;
+}
+
+.auth-switch {
+  text-align: center;
+  margin-top: 22px;
+  color: #cbd5e1;
+}
+
+.auth-message {
+  margin-top: 16px;
+  color: #60a5fa;
+  overflow-wrap: anywhere;
+}
