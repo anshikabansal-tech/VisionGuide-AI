@@ -1,5 +1,4 @@
-
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Eye,
   LayoutDashboard,
@@ -32,7 +31,7 @@ import {
 import Auth from "./Auth";
 import "./App.css";
 
-const API = "http://127.0.0.1:8000";
+const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 const navigation = [
   { name: "Dashboard", icon: LayoutDashboard },
@@ -58,6 +57,13 @@ function App() {
   const [backendConnected, setBackendConnected] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraError, setCameraError] = useState("");
+
+  // Browser camera and detection references
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const lastSpokenRef = useRef({});
+  const [processedImage, setProcessedImage] = useState("");
 
   const [detections, setDetections] = useState([]);
   const [texts, setTexts] = useState([]);
@@ -123,27 +129,77 @@ function App() {
     };
   }, []);
 
-  // FETCH LIVE YOLO AND OCR RESULTS
+  // CONNECT THE BROWSER CAMERA TO THE VIDEO ELEMENT
   useEffect(() => {
-    if (!cameraOn) {
-      setDetections([]);
-      setTexts([]);
-      return;
-    }
+    if (!cameraOn || !streamRef.current || !videoRef.current) return;
 
-    let mounted = true;
+    videoRef.current.srcObject = streamRef.current;
 
-    async function pollResults() {
+    videoRef.current.play().catch(error => {
+      console.error("Camera playback error:", error);
+      setCameraError("Unable to start camera preview.");
+    });
+  }, [cameraOn]);
+
+  // SEND BROWSER CAMERA FRAMES TO THE YOLO BACKEND
+  useEffect(() => {
+    if (!cameraOn) return;
+
+    let cancelled = false;
+    let timer;
+
+    async function processFrame() {
       try {
-        const response = await fetch(`${API}/api/detections`);
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
+
+        if (
+          !video ||
+          !canvas ||
+          video.readyState < 2 ||
+          !video.videoWidth
+        ) {
+          timer = setTimeout(processFrame, 300);
+          return;
+        }
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+
+        const context = canvas.getContext("2d");
+
+        context.drawImage(
+          video,
+          0,
+          0,
+          canvas.width,
+          canvas.height
+        );
+
+        const blob = await new Promise(resolve =>
+          canvas.toBlob(resolve, "image/jpeg", 0.7)
+        );
+
+        if (!blob || cancelled) return;
+
+        const formData = new FormData();
+
+        formData.append("file", blob, "frame.jpg");
+
+        const response = await fetch(`${API}/api/detect`, {
+          method: "POST",
+          body: formData
+        });
 
         if (!response.ok) {
-          throw new Error("Detection request failed");
+          throw new Error(
+            `Detection request failed (${response.status})`
+          );
         }
 
         const data = await response.json();
 
-        if (!mounted) return;
+        if (cancelled) return;
 
         const newDetections = Array.isArray(data.detections)
           ? data.detections
@@ -155,17 +211,51 @@ function App() {
 
         setDetections(newDetections);
         setTexts(newTexts);
+        setProcessedImage(data.image || "");
 
+        // BROWSER VOICE ANNOUNCEMENTS
+        // Repeat cooldown: 5 seconds
+        if ("speechSynthesis" in window) {
+          const now = Date.now();
+
+          newDetections.forEach(item => {
+            const key =
+              `${item.object}-${item.position}-${item.proximity}`;
+
+            const lastTime = lastSpokenRef.current[key] || 0;
+
+            if (now - lastTime >= 5000) {
+              const utterance = new SpeechSynthesisUtterance(
+                `${item.object}, ${item.position}, ${String(
+                  item.proximity
+                ).toLowerCase()}`
+              );
+
+              utterance.rate = 1;
+
+              window.speechSynthesis.speak(utterance);
+
+              lastSpokenRef.current[key] = now;
+            }
+          });
+        }
+
+        // SAVE HISTORY WHEN DETECTED SCENE CHANGES
         if (newDetections.length > 0 || newTexts.length > 0) {
           setHistory(previous => {
             const entry = {
               id: Date.now(),
               time: new Date().toLocaleString(),
-              objects: newDetections.map(item => item.object),
+
+              objects: newDetections.map(
+                item => item.object
+              ),
+
               details: newDetections.map(
                 item =>
                   `${item.object} · ${item.position} · ${item.proximity}`
               ),
+
               texts: newTexts.map(item =>
                 typeof item === "string" ? item : item.text
               )
@@ -197,18 +287,27 @@ function App() {
             return updated;
           });
         }
+
+        timer = setTimeout(processFrame, 900);
+
       } catch (error) {
-        console.error("Detection error:", error);
+        if (!cancelled) {
+          console.error("Detection error:", error);
+
+          setCameraError(
+            "Detection failed. Please check your backend connection."
+          );
+
+          timer = setTimeout(processFrame, 2000);
+        }
       }
     }
 
-    pollResults();
-
-    const interval = setInterval(pollResults, 1200);
+    processFrame();
 
     return () => {
-      mounted = false;
-      clearInterval(interval);
+      cancelled = true;
+      clearTimeout(timer);
     };
   }, [cameraOn]);
 
@@ -232,11 +331,15 @@ function App() {
   // LOGIN
   function handleLogin(data) {
     setUser(data);
-    localStorage.setItem("visionguide_user", JSON.stringify(data));
+
+    localStorage.setItem(
+      "visionguide_user",
+      JSON.stringify(data)
+    );
   }
 
   // START CAMERA
-  function startCamera() {
+  async function startCamera() {
     setCameraError("");
 
     if (!backendConnected) {
@@ -246,36 +349,75 @@ function App() {
       return;
     }
 
-    setDetections([]);
-    setTexts([]);
-    setSessionSeconds(0);
-    setCameraOn(true);
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error(
+          "Browser camera access is not supported."
+        );
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        },
+        audio: false
+      });
+
+      streamRef.current = stream;
+      lastSpokenRef.current = {};
+
+      setDetections([]);
+      setTexts([]);
+      setProcessedImage("");
+      setSessionSeconds(0);
+
+      setCameraOn(true);
+
+    } catch (error) {
+      console.error("Camera error:", error);
+
+      setCameraError(
+        error.name === "NotAllowedError"
+          ? "Camera permission denied. Please allow camera access."
+          : "Unable to access camera. Please check your camera and browser permissions."
+      );
+    }
   }
 
   // STOP CAMERA AND VOICE
-  async function stopCamera() {
+  function stopCamera() {
     setCameraOn(false);
+
+    if (streamRef.current) {
+      streamRef.current
+        .getTracks()
+        .forEach(track => track.stop());
+
+      streamRef.current = null;
+    }
+
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+
+    setProcessedImage("");
     setDetections([]);
     setTexts([]);
     setSessionSeconds(0);
 
-    try {
-      const response = await fetch(`${API}/api/stop-camera`, {
-        method: "POST"
-      });
-
-      if (!response.ok) {
-        throw new Error("Camera stop request failed");
-      }
-    } catch (error) {
-      console.error("Stop camera error:", error);
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
     }
   }
 
   // LOGOUT
   function handleLogout() {
     stopCamera();
+
     localStorage.removeItem("visionguide_user");
+
     setUser(null);
     setProfileOpen(false);
   }
@@ -328,7 +470,9 @@ function App() {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
 
-    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    return `${String(mins).padStart(2, "0")}:${String(
+      secs
+    ).padStart(2, "0")}`;
   }
 
   if (!user) {
@@ -345,30 +489,53 @@ function App() {
             <p>Real-time visual monitoring</p>
           </div>
 
-          <div className={`vg-camera-status ${cameraOn ? "online" : ""}`}>
+          <div
+            className={`vg-camera-status ${
+              cameraOn ? "online" : ""
+            }`}
+          >
             <span />
             {cameraOn ? "CAMERA ACTIVE" : "CAMERA OFF"}
           </div>
         </div>
 
         <div className="vg-camera-screen">
-          {cameraOn ? (
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            style={{
+              display: processedImage
+                ? "none"
+                : cameraOn
+                  ? "block"
+                  : "none",
+
+              width: "100%",
+              height: "100%",
+              objectFit: "contain"
+            }}
+          />
+
+          {cameraOn && processedImage && (
             <img
-              src={`${API}/video_feed`}
-              alt="Live camera feed"
+              src={processedImage}
+              alt="AI processed camera feed"
               style={{
                 width: "100%",
                 height: "100%",
                 objectFit: "contain"
               }}
-              onError={() => {
-                setCameraError(
-                  "Unable to load camera feed. Check backend and camera."
-                );
-                stopCamera();
-              }}
             />
-          ) : (
+          )}
+
+          <canvas
+            ref={canvasRef}
+            style={{ display: "none" }}
+          />
+
+          {!cameraOn && (
             <div className="vg-camera-placeholder">
               <div className="vg-camera-symbol">
                 <Camera size={40} />
@@ -400,12 +567,18 @@ function App() {
           </div>
 
           {!cameraOn ? (
-            <button className="vg-start-button" onClick={startCamera}>
+            <button
+              className="vg-start-button"
+              onClick={startCamera}
+            >
               <Play size={17} fill="currentColor" />
               Start Camera
             </button>
           ) : (
-            <button className="vg-stop-button" onClick={stopCamera}>
+            <button
+              className="vg-stop-button"
+              onClick={stopCamera}
+            >
               <Square size={15} fill="currentColor" />
               Stop Camera
             </button>
@@ -425,7 +598,10 @@ function App() {
             <p>AI object recognition output</p>
           </div>
 
-          <Crosshair size={22} className="vg-blue-icon" />
+          <Crosshair
+            size={22}
+            className="vg-blue-icon"
+          />
         </div>
 
         {safeDetections.length === 0 ? (
@@ -449,6 +625,7 @@ function App() {
               >
                 <div>
                   <strong>{item.object}</strong>
+
                   <span>
                     {item.position} · {item.proximity}
                   </span>
@@ -490,7 +667,10 @@ function App() {
             <p>Text detected from camera</p>
           </div>
 
-          <FileText size={22} className="vg-blue-icon" />
+          <FileText
+            size={22}
+            className="vg-blue-icon"
+          />
         </div>
 
         {texts.length === 0 ? (
@@ -509,7 +689,9 @@ function App() {
           <div className="vg-ocr-results">
             {texts.map((item, index) => (
               <p key={index}>
-                {typeof item === "string" ? item : item.text}
+                {typeof item === "string"
+                  ? item
+                  : item.text}
               </p>
             ))}
           </div>
@@ -538,7 +720,9 @@ function App() {
 
         <div className="vg-integration-status">
           <span />
-          {cameraOn ? "Voice guidance enabled" : "Waiting for camera"}
+          {cameraOn
+            ? "Voice guidance enabled"
+            : "Waiting for camera"}
         </div>
       </div>
     );
@@ -550,14 +734,21 @@ function App() {
       return (
         <div className="vg-empty-state">
           <History size={32} />
+
           <h4>No recent activity</h4>
-          <p>Start the camera to record detection activity.</p>
+
+          <p>
+            Start the camera to record detection activity.
+          </p>
         </div>
       );
     }
 
     return safeHistory.slice(0, limit).map((item, index) => (
-      <div className="vg-activity-item" key={item.id || index}>
+      <div
+        className="vg-activity-item"
+        key={item.id || index}
+      >
         <div className="vg-activity-icon">
           <ScanEye size={20} />
         </div>
@@ -569,6 +760,7 @@ function App() {
             {Array.isArray(item.details)
               ? item.details.join(", ")
               : `Objects: ${(item.objects || []).join(", ")}`}
+
             {item.texts?.length > 0
               ? ` | Text: ${item.texts.join(", ")}`
               : ""}
@@ -586,15 +778,23 @@ function App() {
       <>
         <section className="vg-welcome">
           <div>
-            <span className="vg-eyebrow">YOUR AI ASSISTANT</span>
+            <span className="vg-eyebrow">
+              YOUR AI ASSISTANT
+            </span>
+
             <h2>Welcome, {displayName}!</h2>
-            <p>Experience smarter visual assistance in real time.</p>
+
+            <p>
+              Experience smarter visual assistance in real time.
+            </p>
           </div>
 
           <div className="vg-backend-status">
             <span
               style={{
-                background: backendConnected ? "#22c55e" : "#eab308"
+                background: backendConnected
+                  ? "#22c55e"
+                  : "#eab308"
               }}
             />
 
@@ -608,38 +808,56 @@ function App() {
           <div className="vg-stat-card">
             <div className="vg-stat-top">
               <span>Objects Detected</span>
+
               <div className="vg-stat-icon blue">
                 <ScanEye size={21} />
               </div>
             </div>
 
-            <h3>{cameraOn ? safeDetections.length : "—"}</h3>
-            <p>{cameraOn ? "Live YOLO detections" : "Waiting for camera"}</p>
+            <h3>
+              {cameraOn ? safeDetections.length : "—"}
+            </h3>
+
+            <p>
+              {cameraOn
+                ? "Live YOLO detections"
+                : "Waiting for camera"}
+            </p>
           </div>
 
           <div className="vg-stat-card">
             <div className="vg-stat-top">
               <span>Current Session</span>
+
               <div className="vg-stat-icon purple">
                 <Clock3 size={21} />
               </div>
             </div>
 
             <h3>{formatTime(sessionSeconds)}</h3>
-            <p>{cameraOn ? "Session in progress" : "No active session"}</p>
+
+            <p>
+              {cameraOn
+                ? "Session in progress"
+                : "No active session"}
+            </p>
           </div>
 
           <div className="vg-stat-card">
             <div className="vg-stat-top">
               <span>Detection Status</span>
+
               <div className="vg-stat-icon green">
                 <Activity size={21} />
               </div>
             </div>
 
             <h3>{cameraOn ? "Active" : "Inactive"}</h3>
+
             <p>
-              {cameraOn ? "YOLO detection running" : "Start camera to begin"}
+              {cameraOn
+                ? "YOLO detection running"
+                : "Start camera to begin"}
             </p>
           </div>
         </section>
@@ -661,7 +879,11 @@ function App() {
               <p>Your latest detection activity</p>
             </div>
 
-            <button onClick={() => setActivePage("Activity History")}>
+            <button
+              onClick={() =>
+                setActivePage("Activity History")
+              }
+            >
               View history <ArrowUpRight size={16} />
             </button>
           </div>
@@ -678,8 +900,12 @@ function App() {
       <>
         <section className="vg-page-intro">
           <span className="vg-eyebrow">REAL-TIME AI</span>
+
           <h2>Live Detection</h2>
-          <p>Monitor your camera feed and detected objects.</p>
+
+          <p>
+            Monitor your camera feed and detected objects.
+          </p>
         </section>
 
         <section className="vg-workspace">
@@ -694,9 +920,11 @@ function App() {
 
         <div className="vg-info-note">
           <ShieldCheck size={20} />
+
           <p>
-            Proximity labels are rough visual estimates based on bounding-box
-            size. They are not measured distances or safety-critical navigation.
+            Proximity labels are rough visual estimates based on
+            bounding-box size. They are not measured distances
+            or safety-critical navigation.
           </p>
         </div>
       </>
@@ -709,9 +937,15 @@ function App() {
       <>
         <section className="vg-page-intro vg-page-heading-row">
           <div>
-            <span className="vg-eyebrow">YOUR RECORDS</span>
+            <span className="vg-eyebrow">
+              YOUR RECORDS
+            </span>
+
             <h2>Activity History</h2>
-            <p>Review recent objects detected during your sessions.</p>
+
+            <p>
+              Review recent objects detected during your sessions.
+            </p>
           </div>
 
           <button
@@ -733,7 +967,9 @@ function App() {
 
             <div>
               <span>Camera status</span>
-              <strong>{cameraOn ? "Active" : "Inactive"}</strong>
+              <strong>
+                {cameraOn ? "Active" : "Inactive"}
+              </strong>
             </div>
           </div>
 
@@ -749,8 +985,12 @@ function App() {
       <>
         <section className="vg-page-intro">
           <span className="vg-eyebrow">ACCOUNT</span>
+
           <h2>My Profile</h2>
-          <p>View and update your account information.</p>
+
+          <p>
+            View and update your account information.
+          </p>
         </section>
 
         <section className="vg-panel vg-form-panel">
@@ -768,25 +1008,34 @@ function App() {
           <div className="vg-form-grid">
             <label>
               Full name
+
               <input
                 value={profileName}
-                onChange={event => setProfileName(event.target.value)}
+                onChange={event =>
+                  setProfileName(event.target.value)
+                }
                 placeholder="Enter your name"
               />
             </label>
 
             <label>
               Email address
+
               <input
                 type="email"
                 value={profileEmail}
-                onChange={event => setProfileEmail(event.target.value)}
+                onChange={event =>
+                  setProfileEmail(event.target.value)
+                }
                 placeholder="Enter your email"
               />
             </label>
           </div>
 
-          <button className="vg-start-button" onClick={saveProfile}>
+          <button
+            className="vg-start-button"
+            onClick={saveProfile}
+          >
             <Save size={16} />
             Save changes
           </button>
@@ -807,9 +1056,15 @@ function App() {
     return (
       <>
         <section className="vg-page-intro">
-          <span className="vg-eyebrow">PREFERENCES & SYSTEM</span>
+          <span className="vg-eyebrow">
+            PREFERENCES & SYSTEM
+          </span>
+
           <h2>Settings</h2>
-          <p>Check your application and AI service configuration.</p>
+
+          <p>
+            Check your application and AI service configuration.
+          </p>
         </section>
 
         <section className="vg-settings-list">
@@ -820,7 +1075,9 @@ function App() {
 
             <div>
               <h3>AI Backend Connection</h3>
-              <p>Connection to the local Python FastAPI service.</p>
+              <p>
+                Connection to the Python FastAPI service.
+              </p>
             </div>
 
             <span
@@ -839,10 +1096,16 @@ function App() {
 
             <div>
               <h3>Camera Service</h3>
-              <p>Camera starts when you press Start Camera.</p>
+              <p>
+                Camera starts when you press Start Camera.
+              </p>
             </div>
 
-            <span className={`vg-setting-state ${cameraOn ? "good" : ""}`}>
+            <span
+              className={`vg-setting-state ${
+                cameraOn ? "good" : ""
+              }`}
+            >
               {cameraOn ? "Running" : "Stopped"}
             </span>
           </div>
@@ -854,11 +1117,13 @@ function App() {
 
             <div>
               <h3>Voice Announcements</h3>
-              <p>Voice announcements are controlled by the Python backend.</p>
+              <p>
+                Voice announcements use your browser's speech service.
+              </p>
             </div>
 
             <span className="vg-setting-state good">
-              Backend enabled
+              Browser enabled
             </span>
           </div>
 
@@ -869,20 +1134,23 @@ function App() {
 
             <div>
               <h3>Privacy</h3>
-              <p>Camera access is controlled by your camera session.</p>
+              <p>
+                Camera access is controlled by your camera session.
+              </p>
             </div>
 
             <span className="vg-setting-state good">
-              Local service
+              User controlled
             </span>
           </div>
         </section>
 
         <div className="vg-info-note">
           <ShieldCheck size={20} />
+
           <p>
-            This is an experimental assistive prototype, not a certified
-            navigation or obstacle-avoidance system.
+            This is an experimental assistive prototype, not a
+            certified navigation or obstacle-avoidance system.
           </p>
         </div>
       </>
@@ -919,7 +1187,11 @@ function App() {
   return (
     <div className="vg-app">
       {/* SIDEBAR */}
-      <aside className={`vg-sidebar ${sidebarOpen ? "" : "collapsed"}`}>
+      <aside
+        className={`vg-sidebar ${
+          sidebarOpen ? "" : "collapsed"
+        }`}
+      >
         <div className="vg-brand">
           <div className="vg-brand-icon">
             <Eye size={25} />
@@ -946,12 +1218,16 @@ function App() {
               <button
                 key={item.name}
                 title={!sidebarOpen ? item.name : ""}
-                className={`vg-nav-item ${active ? "active" : ""}`}
+                className={`vg-nav-item ${
+                  active ? "active" : ""
+                }`}
                 onClick={() => setActivePage(item.name)}
               >
                 <Icon size={20} />
 
-                {sidebarOpen && <span>{item.name}</span>}
+                {sidebarOpen && (
+                  <span>{item.name}</span>
+                )}
 
                 {active && sidebarOpen && <i />}
               </button>
@@ -962,12 +1238,17 @@ function App() {
         {sidebarOpen && (
           <div className="vg-privacy">
             <ShieldCheck size={25} />
+
             <h4>Your privacy matters</h4>
+
             <p>Camera access is controlled by you.</p>
           </div>
         )}
 
-        <button className="vg-logout" onClick={handleLogout}>
+        <button
+          className="vg-logout"
+          onClick={handleLogout}
+        >
           <LogOut size={19} />
           {sidebarOpen && "Sign out"}
         </button>
@@ -980,7 +1261,9 @@ function App() {
           <div className="vg-header-left">
             <button
               className="vg-menu-button"
-              onClick={() => setSidebarOpen(!sidebarOpen)}
+              onClick={() =>
+                setSidebarOpen(!sidebarOpen)
+              }
             >
               <Menu size={22} />
             </button>
@@ -1004,7 +1287,9 @@ function App() {
             <div className="vg-profile-wrapper">
               <button
                 className="vg-profile-button"
-                onClick={() => setProfileOpen(!profileOpen)}
+                onClick={() =>
+                  setProfileOpen(!profileOpen)
+                }
               >
                 <div className="vg-avatar">
                   {displayName.charAt(0).toUpperCase()}

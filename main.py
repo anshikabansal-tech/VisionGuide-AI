@@ -1,5 +1,4 @@
-
-from fastapi import FastAPI
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from ultralytics import YOLO
@@ -9,6 +8,8 @@ import threading
 import time
 import queue
 import subprocess
+import numpy as np
+import base64
 
 
 # ==========================================
@@ -568,3 +569,149 @@ def get_detections():
             "texts": list(latest_texts)
 
         }
+# ==========================================
+# CLOUD CAMERA FRAME DETECTION
+# ==========================================
+
+model_lock = threading.Lock()
+
+
+@app.post("/api/detect")
+async def detect_frame(file: UploadFile = File(...)):
+
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid image uploaded"
+        )
+
+    image_bytes = await file.read()
+
+    if not image_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="Empty image received"
+        )
+
+    try:
+        image_array = np.frombuffer(image_bytes, np.uint8)
+
+        frame = cv2.imdecode(
+            image_array,
+            cv2.IMREAD_COLOR
+        )
+
+        if frame is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Could not read image"
+            )
+
+        height, width = frame.shape[:2]
+
+        with model_lock:
+            results = model.predict(
+                frame,
+                conf=0.35,
+                imgsz=320,
+                verbose=False
+            )
+
+        detections = []
+
+        for result in results:
+            for box in result.boxes:
+
+                x1, y1, x2, y2 = map(
+                    int,
+                    box.xyxy[0].tolist()
+                )
+
+                class_id = int(box.cls[0])
+                confidence = float(box.conf[0])
+                object_name = model.names[class_id]
+
+                center_x = (x1 + x2) // 2
+
+                if center_x < width / 3:
+                    position = "Left"
+                elif center_x > width * 2 / 3:
+                    position = "Right"
+                else:
+                    position = "Center"
+
+                box_area = (
+                    max(0, x2 - x1) *
+                    max(0, y2 - y1)
+                )
+
+                area_percentage = (
+                    box_area / (width * height)
+                ) * 100
+
+                if area_percentage > 18:
+                    proximity = "Near"
+                elif area_percentage > 7:
+                    proximity = "Medium"
+                else:
+                    proximity = "Far"
+
+                detections.append({
+                    "object": object_name,
+                    "confidence": round(confidence * 100, 1),
+                    "position": position,
+                    "proximity": proximity
+                })
+
+                label = (
+                    f"{object_name} "
+                    f"{confidence:.2f} "
+                    f"{position} {proximity}"
+                )
+
+                cv2.rectangle(
+                    frame,
+                    (x1, y1),
+                    (x2, y2),
+                    (50, 160, 255),
+                    2
+                )
+
+                cv2.putText(
+                    frame,
+                    label,
+                    (x1, max(y1 - 10, 20)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (50, 160, 255),
+                    2
+                )
+
+        success, buffer = cv2.imencode(".jpg", frame)
+
+        if not success:
+            raise HTTPException(
+                status_code=500,
+                detail="Image encoding failed"
+            )
+
+        encoded_image = base64.b64encode(
+            buffer.tobytes()
+        ).decode("utf-8")
+
+        return {
+            "camera_active": True,
+            "count": len(detections),
+            "detections": detections,
+            "texts": [],
+            "image": f"data:image/jpeg;base64,{encoded_image}"
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        )
